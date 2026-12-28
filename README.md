@@ -8,7 +8,7 @@ Lantern Crypto Momentum is a spot-only crypto trading bot that races live on
 predicted.gg for seven days. It scores BTC, ETH and SOL by blended 7-day and
 14-day momentum from Kraken's public daily candles, weights positions by
 score over realised volatility, caps gross exposure near 32% of equity, and
-stages every rebalance into tranches of at most $1,250. Spot only means no
+stages every rebalance into tranches of at most $700. Spot only means no
 leverage, no funding and no liquidation path — the right shape for a
 variance-penalising MPPM(gamma=10) score. When every momentum score turns
 negative the bot holds cash instead of forcing trades. Every live order is

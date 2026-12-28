@@ -2,7 +2,8 @@
 
 import unittest
 
-from bot import MAX_GROSS, MAX_SINGLE, momentum_score, plan_orders, target_weights
+from bot import (MAX_GROSS, MAX_SINGLE, interleave, momentum_score,
+                 plan_orders, target_weights)
 
 
 class MomentumTests(unittest.TestCase):
@@ -49,13 +50,20 @@ class PlanTests(unittest.TestCase):
         self.assertGreaterEqual(len(orders), 10)
         for _, side, usd in orders:
             self.assertEqual(side, "buy")
-            self.assertLessEqual(usd, 2500.0)
+            self.assertLessEqual(usd, 700.0)
 
     def test_inside_band_means_no_trade(self):
         weights = {"BTC-USD": 0.10, "ETH-USD": 0.0, "SOL-USD": 0.0}
         prices = {"BTC-USD": 50000.0, "ETH-USD": 1600.0, "SOL-USD": 60.0}
         holdings = {"BTC-USD": 0.2, "ETH-USD": 0.0, "SOL-USD": 0.0}
         self.assertEqual(plan_orders(100000.0, weights, prices, holdings), [])
+
+    def test_interleave_rotates_symbols(self):
+        orders = [("ETH-USD", "buy", 700.0), ("ETH-USD", "buy", 700.0),
+                  ("SOL-USD", "buy", 700.0), ("SOL-USD", "buy", 700.0)]
+        rotated = interleave(orders)
+        self.assertEqual([o[0] for o in rotated],
+                         ["ETH-USD", "SOL-USD", "ETH-USD", "SOL-USD"])
 
     def test_sell_never_exceeds_holding(self):
         weights = {"BTC-USD": 0.0, "ETH-USD": 0.0, "SOL-USD": 0.0}

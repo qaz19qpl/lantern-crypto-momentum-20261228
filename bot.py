@@ -12,7 +12,7 @@ penalises variance heavily and floors any liquidation. So this bot:
   public daily candles and weights by score over realised volatility;
 * caps gross exposure near 32% of equity (less when momentum is weak,
   zero when every score is negative, so cash par is the fallback);
-* stages every rebalance into tranches of at most $1,250 to limit
+* stages every rebalance into tranches of at most $700 to limit
   slippage, and only trades when a position is at least 1.5% of equity
   away from its target, so fees do not churn the book;
 * tags every live order ``mf1.<commit8>.<n>`` with a counter recovered
@@ -52,7 +52,7 @@ UNIVERSE = {
 
 MAX_GROSS = 0.32        # hard cap on total spot exposure / equity
 MAX_SINGLE = 0.15       # hard cap per coin / equity
-TRANCHE_USD = 1250.0    # largest single staged order
+TRANCHE_USD = 700.0    # largest single staged order
 REBALANCE_BAND = 0.015  # ignore gaps smaller than 1.5% of equity
 MIN_ORDER_USD = 100.0   # never send dust
 
@@ -66,28 +66,56 @@ def http_json(url, *, method="GET", payload=None, api_key=None, timeout=30):
         headers["Content-Type"] = "application/json"
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
-    # Transient connection drops are common through some proxies. Retrying
-    # is safe here: reads are idempotent and every order carries a unique
-    # client_order_id that the venue treats as its idempotency key, so a
-    # retried POST can never place the same tranche twice.
+    # Transient connection drops are common through some proxies (the
+    # stdlib client in particular can see truncated chunked bodies), so
+    # prefer requests when it is installed and fall back to urllib.
+    # Retrying is safe here: reads are idempotent and every order carries
+    # a unique client_order_id that the venue treats as its idempotency
+    # key, so a retried POST can never place the same tranche twice.
+    # A 422 order_refused (for example the venue's per-minute volume cap
+    # on one instrument) is also retried after a minute with the same
+    # tag and body; a refused order was never accepted.
+    try:
+        import requests
+    except ImportError:
+        requests = None
     last_error = None
-    for attempt in range(6):
-        request = urllib.request.Request(url, data=data, headers=headers,
-                                         method=method)
+    refused = 0
+    for attempt in range(10):
+        status, text, retry_after = None, "", None
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read().decode())
-        except urllib.error.HTTPError as error:
-            if error.code not in (429, 500, 502, 503, 504):
-                raise
+            if requests is not None:
+                response = requests.request(method, url, data=data,
+                                            headers=headers, timeout=timeout)
+                status, text = response.status_code, response.text
+                retry_after = response.headers.get("Retry-After")
+            else:
+                request = urllib.request.Request(url, data=data,
+                                                 headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(request, timeout=timeout) as resp:
+                        status, text = resp.status, resp.read().decode()
+                except urllib.error.HTTPError as error:
+                    status = error.code
+                    text = error.read().decode(errors="replace")
+                    retry_after = error.headers.get("Retry-After")
+        except Exception as error:  # transport failure: retry with backoff
             last_error = error
-            wait = float(error.headers.get("Retry-After") or 2 ** attempt)
-        except (urllib.error.URLError, http.client.HTTPException,
-                ConnectionError, TimeoutError) as error:
-            last_error = error
-            wait = 2 ** attempt
-        if attempt < 5:
-            time.sleep(min(wait, 30))
+            if attempt < 9:
+                time.sleep(min(2 ** attempt, 30))
+            continue
+        if 200 <= status < 300:
+            return json.loads(text)
+        last_error = RuntimeError(f"HTTP {status}: {text[:300]}")
+        if status == 422 and refused < 3:
+            refused += 1
+            print(f"  order refused (422), waiting 65s: {text[:200]}")
+            time.sleep(65)
+            continue
+        if status in (429, 500, 502, 503, 504) and attempt < 9:
+            time.sleep(min(float(retry_after or 2 ** attempt), 60))
+            continue
+        raise last_error
     raise RuntimeError(f"{method} {url} failed after retries: {last_error}")
 
 
@@ -236,6 +264,25 @@ def plan_orders(equity, weights, prices, holdings):
     return orders
 
 
+def interleave(orders):
+    """Round-robin tranches across symbols.
+
+    The venue caps how much of one instrument an agent may open per
+    minute, counting same-side orders together, so rotating symbols
+    (with a pause between orders) keeps each instrument under its cap
+    instead of firing every tranche of one coin back to back.
+    """
+    queues = {}
+    for order in orders:
+        queues.setdefault(order[0], []).append(order)
+    rotated = []
+    while any(queues.values()):
+        for symbol in UNIVERSE:
+            if queues.get(symbol):
+                rotated.append(queues[symbol].pop(0))
+    return rotated
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--commit8", required=True,
@@ -307,7 +354,7 @@ def main(argv=None):
         print("dry run only; pass --live to trade")
         return 0
 
-    for symbol, side, usd in orders:
+    for symbol, side, usd in interleave(orders):
         qty = usd / prices[symbol]
         if side == "sell":
             qty = min(qty, holdings[symbol])
@@ -315,7 +362,7 @@ def main(argv=None):
                 continue
             holdings[symbol] -= qty
         venue.place(symbol, side, qty)
-        time.sleep(2)
+        time.sleep(15)  # pace under the venue's per-minute volume cap
 
     after = venue.account()
     print(f"after: equity={float(after['equity']):.2f} cash={after.get('cash')} "
