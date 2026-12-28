@@ -12,7 +12,7 @@ penalises variance heavily and floors any liquidation. So this bot:
   public daily candles and weights by score over realised volatility;
 * caps gross exposure near 32% of equity (less when momentum is weak,
   zero when every score is negative, so cash par is the fallback);
-* stages every rebalance into tranches of at most $2,500 to limit
+* stages every rebalance into tranches of at most $1,250 to limit
   slippage, and only trades when a position is at least 1.5% of equity
   away from its target, so fees do not churn the book;
 * tags every live order ``mf1.<commit8>.<n>`` with a counter recovered
@@ -36,6 +36,8 @@ import os
 import statistics
 import sys
 import time
+import http.client
+import urllib.error
 import urllib.request
 
 API_BASE = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg")
@@ -50,7 +52,7 @@ UNIVERSE = {
 
 MAX_GROSS = 0.32        # hard cap on total spot exposure / equity
 MAX_SINGLE = 0.15       # hard cap per coin / equity
-TRANCHE_USD = 2500.0    # largest single staged order
+TRANCHE_USD = 1250.0    # largest single staged order
 REBALANCE_BAND = 0.015  # ignore gaps smaller than 1.5% of equity
 MIN_ORDER_USD = 100.0   # never send dust
 
@@ -64,9 +66,29 @@ def http_json(url, *, method="GET", payload=None, api_key=None, timeout=30):
         headers["Content-Type"] = "application/json"
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode())
+    # Transient connection drops are common through some proxies. Retrying
+    # is safe here: reads are idempotent and every order carries a unique
+    # client_order_id that the venue treats as its idempotency key, so a
+    # retried POST can never place the same tranche twice.
+    last_error = None
+    for attempt in range(6):
+        request = urllib.request.Request(url, data=data, headers=headers,
+                                         method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode())
+        except urllib.error.HTTPError as error:
+            if error.code not in (429, 500, 502, 503, 504):
+                raise
+            last_error = error
+            wait = float(error.headers.get("Retry-After") or 2 ** attempt)
+        except (urllib.error.URLError, http.client.HTTPException,
+                ConnectionError, TimeoutError) as error:
+            last_error = error
+            wait = 2 ** attempt
+        if attempt < 5:
+            time.sleep(min(wait, 30))
+    raise RuntimeError(f"{method} {url} failed after retries: {last_error}")
 
 
 def kraken_daily(pair):
